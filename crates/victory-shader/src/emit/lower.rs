@@ -1490,6 +1490,26 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            // `VICTORY_WAVE_REPORT=1`: one line per compute program saying how its console
+            // waves are run on this host (for counting what a 32-lane card costs).
+            if std::env::var_os("VICTORY_WAVE_REPORT").is_some() {
+                let kind = if !x.native.wave64 {
+                    "wave32"
+                } else if wave == 64 {
+                    "wave64-kept"
+                } else if exchange.is_some() {
+                    "wave64-exchange"
+                } else if split_lds {
+                    "wave64-split-lds"
+                } else {
+                    "wave64-halves"
+                };
+                eprintln!(
+                    "WAVE-REPORT kind={kind} group={group} lds_dwords={} console_lanes={console_lanes} host_max={}",
+                    s.lds_dwords,
+                    host_max_wave()
+                );
+            }
         }
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes

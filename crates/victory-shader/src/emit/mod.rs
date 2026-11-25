@@ -634,6 +634,30 @@ fn emit_unmarked(
                 }
             }
         }
+        // Last resort, with the wave-wide form otherwise off: every form above leaves the
+        // program at 64 lanes, which a 32-lane card refuses (E_INVALIDARG at the pipeline),
+        // and every dispatch of it is dropped. Measured on an RTX 5060: 17 such programs a
+        // run (the ray pre-passes and their denoiser, tree culling, water volumetrics, decal
+        // classification, particle visibility), 14 of which the wave-wide form makes into
+        // pipelines the card accepts. Only those otherwise lost take it, so the programs
+        // whose device loss turned the form off keep their other forms.
+        // (`VICTORY_WAVE_WIDE=0`: not even as the last resort.)
+        if !wide_on && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") {
+            let deep = form(ir::without_skips(p, true));
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why);
+                report("wave-wide branches (last resort)", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
