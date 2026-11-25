@@ -562,6 +562,8 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// mips (`crate::resource::ShortOfRoom`).
 pub(crate) static HEAP_TEXTURES_REFUSED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_SHORT: AtomicU64 = AtomicU64::new(0);
+/// Slots made at the last step, tiny (`crate::resource::room_for_tiny`).
+pub(crate) static HEAP_TEXTURES_TINY: AtomicU64 = AtomicU64::new(0);
 
 /// Where the heap's pass ([`State::heap_buffers`]) spends its time, since
 /// the last frame line (diagnostics builds; [`take_heap_pass_split`]):
@@ -2787,7 +2789,7 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            let (mut short, mut reupload) = (false, false);
+            let (mut short, mut tiny, mut reupload) = (false, false, false);
             if !room && bake_source && crate::resource::room_for_bake() {
                 // A bake's own source: made past the line, up to the
                 // bake's ([`bake_sources_first`]).
@@ -2798,7 +2800,20 @@ impl State {
                 // Not whole, then: without its largest mips, up to a higher
                 // line ([`crate::resource::ShortOfRoom`]).
                 short = !has_its_texture && crate::resource::room_for_short();
-                if !has_its_texture && !short {
+                // Past that line: at the last step, tiny, rather than not at
+                // all ([`crate::resource::room_for_tiny`]).
+                tiny = !has_its_texture && !short && crate::resource::room_for_tiny();
+                if tiny {
+                    let n = HEAP_TEXTURES_TINY.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(2000) {
+                        tracing::info!(
+                            so_far = n,
+                            refused_so_far = HEAP_TEXTURES_REFUSED.load(Ordering::Relaxed),
+                            "a texture is made tiny: the card is past the line for textures made short"
+                        );
+                    }
+                }
+                if !has_its_texture && !short && !tiny {
                     refused += 1;
                     add(split::REFUSED, 1);
                     HEAP_TEXTURES_REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -2822,7 +2837,11 @@ impl State {
             }
             // For the rest of this slot's turn: a host copy made here is
             // made without its largest mips.
-            let _short = short.then(crate::resource::ShortOfRoom::begin);
+            let _short = if tiny {
+                Some(crate::resource::ShortOfRoom::tiny())
+            } else {
+                short.then(crate::resource::ShortOfRoom::begin)
+            };
             if reupload {
                 let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n.is_multiple_of(500) {

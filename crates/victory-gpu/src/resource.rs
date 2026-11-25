@@ -1336,8 +1336,9 @@ pub(crate) static SHORT_MADE: [std::sync::atomic::AtomicU64; 3] = [const { std::
 #[cfg(windows)]
 thread_local! {
     /// The host copies made on this thread now are made while the card has
-    /// no room for whole ones ([`ShortOfRoom`]).
-    static SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// no room for whole ones ([`ShortOfRoom`]): 0 whole, 1 short
+    /// ([`short_side`]), 2 tiny ([`tiny_side`]).
+    static SHORT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// While it lives, host copies of textures the title fills are made on this
@@ -1357,7 +1358,15 @@ impl ShortOfRoom {
     /// Host copies made on this thread are made short of room until the
     /// value is dropped.
     pub(crate) fn begin() -> ShortOfRoom {
-        SHORT.set(true);
+        SHORT.set(1);
+        ShortOfRoom(())
+    }
+
+    /// Past the short line too ([`room_for_tiny`]): host copies made on
+    /// this thread keep only their mips of at most [`tiny_side`] texels a
+    /// side until the value is dropped.
+    pub(crate) fn tiny() -> ShortOfRoom {
+        SHORT.set(2);
         ShortOfRoom(())
     }
 }
@@ -1365,8 +1374,56 @@ impl ShortOfRoom {
 #[cfg(windows)]
 impl Drop for ShortOfRoom {
     fn drop(&mut self) {
-        SHORT.set(false);
+        SHORT.set(0);
     }
+}
+
+/// The last step before a texture is refused for want of room
+/// ([`ShortOfRoom::tiny`]): past the short line ([`room_for_short`]), while
+/// the card's memory in use is under 125 percent of its budget
+/// (`VICTORY_TEXTURE_TINY_PERCENT`, 98 to 200; 0: never). What does not fit
+/// the card's budget Windows keeps in the PC's memory shared with it.
+/// On an 8 GB card (RTX 5060: a budget of 7.0 GB, 7.2 GB in use in the first
+/// room) the short line was passed in the first world frames, and from then
+/// on 468,000 slots were refused against 2,100 made short: textures were
+/// missing rather than blurred, and bakes that read them came out black. A
+/// texture of at most 64 texels a side takes a few KB.
+#[cfg(windows)]
+pub(crate) fn room_for_tiny() -> bool {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let percent = *PERCENT.get_or_init(|| {
+        if std::env::var_os("VICTORY_TEXTURE_SHORT").is_some_and(|v| v == "0")
+            || std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some()
+        {
+            return 0;
+        }
+        match std::env::var("VICTORY_TEXTURE_TINY_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(0) => 0,
+            Some(p) => p.clamp(98, 200),
+            None => 125,
+        }
+    });
+    if percent == 0 {
+        return false;
+    }
+    match crate::host::host().and_then(|h| h.video_memory()) {
+        Some([budget, used, ..]) => used < budget / 100 * percent,
+        None => false,
+    }
+}
+
+/// The longest side, in texels, of a host copy made at the last step
+/// ([`ShortOfRoom::tiny`]): 64 unless `VICTORY_TEXTURE_TINY_SIDE` says
+/// another (16 to 256).
+#[cfg(windows)]
+fn tiny_side() -> u64 {
+    static SIDE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIDE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_TINY_SIDE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(64, |side| side.clamp(16, 256))
+    })
 }
 
 /// Whether host copies are made without their largest mips when the card
@@ -1448,8 +1505,8 @@ fn drop_levels(desc: &ResourceDesc) -> u32 {
         return 0;
     }
     let mut n = if always > 0 && width.min(height) >= 512 { always } else { 0 };
-    if SHORT.get() {
-        let side = short_side();
+    if SHORT.get() > 0 {
+        let side = if SHORT.get() == 2 { tiny_side() } else { short_side() };
         while width.max(height) >> n > side {
             n += 1;
         }
