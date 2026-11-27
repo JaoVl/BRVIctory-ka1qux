@@ -422,10 +422,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let native = crate::container_programs(&c)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -487,9 +484,14 @@ fn emit_unmarked(
     // lane runs: once more with its early-outs left out
     // ([`ir::without_early_outs`]), which is what usually keeps the whole
     // body from being a block every lane runs.
+    // Also a wave64 program that reads a lane mask as data, which each half-wave's own mask
+    // may stand for (the upscaler's luminance pass spins on a flag another group sets, and
+    // either half sees it set): its other forms are tried too, before the wave-wide one below.
     let stuck = match &original {
         Ok((_, wave)) => *wave == Some(64),
-        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
+        Err(ShaderError::Unsupported { what, .. }) => {
+            lower::needs_every_lane(what) || *what == lower::LANE_MASK && native.wave64
+        }
         Err(_) => false,
     };
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave

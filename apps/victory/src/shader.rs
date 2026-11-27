@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use victory_game::{sgd5, shaderpack};
 use victory_shader::gfx10::{self, Instruction};
-use victory_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
+use victory_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError};
 
 /// Files above this size are skipped (read whole into memory for now).
 pub(crate) const MAX_FILE: u64 = 2 << 30;
@@ -126,9 +126,10 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, effects: bool) -> R
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
                 let mut listing = Vec::new();
-                // Independent of the bitcode: titles may strip it.
-                let code = dxil;
-                let native = match code.map(|p| native_programs(p.data)) {
+                // Independent of the bitcode: titles may strip it. (Or native
+                // code in an `ACCC` part, without a `DXIL` part.)
+                let code = dxil.or_else(|| container.part(FourCC::ACCC));
+                let native = match code.map(|_| victory_shader::container_programs(&container)) {
                     Some(Ok(programs)) if !programs.is_empty() => {
                         t.with_native += 1;
                         let mut list = Vec::new();

@@ -409,6 +409,162 @@ pub struct UsedResource {
     pub slot: u8,
 }
 
+/// The native programs of a container: from its `DXIL` part
+/// ([`native_programs`]) or, without one, from an `ACCC` part
+/// ([`fspx_programs`]).
+pub fn container_programs(c: &crate::Container) -> Result<Vec<NativeProgram>, ShaderError> {
+    if let Some(part) = c.part(crate::FourCC::DXIL) {
+        return native_programs(part.data);
+    }
+    if let Some(part) = c.part(crate::FourCC::ACCC) {
+        return fspx_programs(part.data);
+    }
+    Err(Malformed("no DXIL part"))
+}
+
+/// `FSPX` version.
+const FSPX_VERSION: u32 = 1;
+/// Kinds of `FSPX` entries.
+const FSPX_SETTINGS: u32 = 0;
+const FSPX_CODE: u32 = 6;
+const FSPX_TABLES: u32 = 7;
+/// A record of the tables entry: a used resource.
+const FSPX_USED: u32 = 0x41;
+/// Dwords of the tables entry's header, and of each record (its kind first).
+const FSPX_TABLES_HEADER: usize = 6;
+const FSPX_RECORD: usize = 8;
+/// Bit of the settings' fifth word: the program runs in 32-lane waves.
+const FSPX_WAVE32: u32 = 1 << 20;
+
+/// The compute program of an `ACCC` part: native code with no `DXIL` part
+/// and nothing packed, the form the AMD upscaler's library
+/// (`amd_fidelityfx_upscaler_xbox.dll`, which titles load on the Series S
+/// profile) stores its programs in. Layout as observed in its 29
+/// containers (offsets in the part's data):
+///
+/// ```text
+/// +0x00 "FSPX" u32 version (1), u32 entry count, u32 bytes
+/// +0x10 per entry: u32 kind, u32 offset, u32 size, u32 0
+/// kind 0  28 B: u32 x3 (not read), u32 thread-group x | y << 16,
+///         u32 thread-group z | flags << 16 (bit 20 of the word: 32-lane
+///         waves; 23 programs of 23 whose code tells agree), u32
+///         COMPUTE_PGM_RSRC1, u32 COMPUTE_PGM_RSRC2
+/// kind 1  20 B: a hash (not read)
+/// kind 6  the GFX10 code
+/// kind 7  six dwords (bytes - 20, code dwords, 0, 0, then bytes: 0x40, 4,
+///         used-resource count, 0), then records of eight dwords, the
+///         first the record's kind: 0x41 a used resource (the 20 bytes of
+///         an FSSM used-resource entry, then -1 and 0), 0x42 a binding and
+///         0x43 a hash (not read)
+/// ```
+///
+/// The thread-group size agrees with `PSV0`'s in all 29, and the user
+/// SGPRs of `COMPUTE_PGM_RSRC2` with the root signature's parameters (from
+/// user-data dword 4 on, as the used-resource entries place them). The
+/// layout is made from the used-resource entries: one parameter per root
+/// slot they name (a table one dword, a root descriptor two, an immediate
+/// sampler none). The same reading as avatarmanz/VIctory-7900XTX 66afb2b,
+/// found apart from it.
+pub fn fspx_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+    if part.get(0..4) != Some(b"FSPX") {
+        return Err(Malformed("ACCC part lacks FSPX magic"));
+    }
+    if u32_at(part, 4)? != FSPX_VERSION {
+        return Err(Malformed("unknown FSPX version"));
+    }
+    let count = u32_at(part, 8)? as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return Err(Malformed("implausible FSPX entry count"));
+    }
+    let (mut settings, mut code, mut tables) = (None, None, None);
+    for i in 0..count {
+        let at = 0x10 + 16 * i;
+        let kind = u32_at(part, at)?;
+        let blob = bytes(part, u32_at(part, at + 4)?.into(), u32_at(part, at + 8)?.into())
+            .ok_or(Malformed("FSPX entry out of bounds"))?;
+        match kind {
+            FSPX_SETTINGS => settings = Some(blob),
+            FSPX_CODE => code = Some(blob),
+            FSPX_TABLES => tables = Some(blob),
+            _ => {}
+        }
+    }
+    let settings = settings.ok_or(Malformed("FSPX without settings"))?;
+    let code = code.ok_or(Malformed("FSPX without code"))?;
+    let groups = u32_at(settings, 12)?;
+    let flags = u32_at(settings, 16)?;
+    let rsrc1 = u32_at(settings, 20)?;
+    let rsrc2 = u32_at(settings, 24)?;
+    let threads = [groups & 0xFFFF, groups >> 16, flags & 0xFFFF];
+    if threads.contains(&0) {
+        return Err(Malformed("FSPX thread group of no threads"));
+    }
+    let wave64 = flags & FSPX_WAVE32 == 0;
+    // `COMPUTE_PGM_RSRC1` gives VGPRs in granules of 8 (32-lane waves) or 4.
+    let granule = if wave64 { 4 } else { 8 };
+    let vgprs = ((rsrc1 & 0x3F) as u16 + 1) * granule;
+    let mut used = Vec::new();
+    if let Some(tables) = tables {
+        let words = tables.len() / 4;
+        let mut at = FSPX_TABLES_HEADER;
+        while at + FSPX_RECORD <= words {
+            if u32_at(tables, 4 * at)? == FSPX_USED {
+                let e = &tables[4 * (at + 1)..4 * (at + 1) + ENTRY_SIZE as usize];
+                used.push(UsedResource {
+                    kind: match e[0] {
+                        0 => ResourceType::Srv,
+                        1 => ResourceType::Sampler,
+                        2 => ResourceType::Cbv,
+                        3 => ResourceType::Uav,
+                        n => ResourceType::Other(n),
+                    },
+                    root: RootType::from_raw(e[1].into()),
+                    table_offset_dwords: le32(e, 4),
+                    lower_bound: le32(e, 8),
+                    // (The word in FSSM's stride place is the view's
+                    // dimension here: 1 buffer, 4 2D, 0 root view.)
+                    stride: 0,
+                    dwords: e[16],
+                    user_data: e[17],
+                    slot: e[18],
+                });
+            }
+            at += FSPX_RECORD;
+        }
+    }
+    let mut layout: Vec<RootParam> = Vec::new();
+    for u in &used {
+        if let Some(p) = layout.iter_mut().find(|p| p.slot == u.slot) {
+            p.base_register = p.base_register.min(u.lower_bound);
+            continue;
+        }
+        let sgprs = match u.root {
+            RootType::Descriptor => 2,
+            // The code holds an immediate sampler's words: no user data.
+            RootType::ImmediateSampler => continue,
+            _ => 1,
+        };
+        layout.push(RootParam {
+            root: u.root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: u.lower_bound,
+            user_data: u.user_data,
+            slot: u.slot,
+        });
+    }
+    layout.sort_by_key(|p| p.slot);
+    Ok(vec![NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: vgprs.min(256),
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo { rsrc2, threads }),
+        code: code.to_vec(),
+    }])
+}
+
 /// The native programs in a `DXIL` part's data; empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {

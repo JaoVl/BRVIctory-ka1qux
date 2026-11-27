@@ -197,9 +197,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
+    // (Native code in a `DXIL` part, or in an `ACCC` part without one.)
+    let programs = if c.part(FourCC::DXIL).is_some() || c.part(FourCC::ACCC).is_some() {
+        victory_shader::container_programs(&c).map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
