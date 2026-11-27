@@ -136,7 +136,8 @@ fn present_behind() -> bool {
 /// the queue `this` holds. False if it has to run the old way.
 #[cfg(windows)]
 fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool {
-    if this.is_null() || planes == 0 || PRESENTS_HELD.load(Ordering::Relaxed) != 0 {
+    // Two planes are put together on the present's own way.
+    if this.is_null() || planes == 0 || (planes > 1 && crate::compose::on()) || PRESENTS_HELD.load(Ordering::Relaxed) != 0 {
         return false;
     }
     let frame = FRAMES.load(Ordering::Relaxed) + 1;
@@ -1131,6 +1132,21 @@ fn execute_now(this: This, count: u32, lists: *const This) {
     }
 }
 
+/// A present's second plane's first resource (plane descriptions are 72
+/// bytes apart, see `log_planes`).
+#[cfg(windows)]
+fn second_plane(plane_parameters: *const Plane) -> Option<This> {
+    let at = (plane_parameters as usize).checked_add(72)? as *const Plane;
+    // SAFETY: the title passed at least two plane descriptions.
+    let plane = unsafe { at.as_ref() }?;
+    if plane.count == 0 || plane.resources.is_null() {
+        return None;
+    }
+    // SAFETY: the plane lists `count` resources.
+    let r = unsafe { *plane.resources };
+    (!r.is_null()).then_some(r)
+}
+
 /// The start of a present plane: frame token, then the plane's resources.
 #[repr(C)]
 pub(crate) struct Plane {
@@ -1309,6 +1325,8 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(windows)]
     let presenting = std::time::Instant::now();
+    #[cfg(windows)]
+    log_planes(planes, plane_parameters, _parameters);
     let hr = present_now(this, planes, plane_parameters);
     #[cfg(windows)]
     {
@@ -1318,6 +1336,83 @@ extern "system" fn present(
         crate::fence::pace::frame();
     }
     hr
+}
+
+/// `VICTORY_PRESENT_LOG=1`: what the title hands a present (how many
+/// planes, the first bytes of their descriptions and of the present's own
+/// parameters, the first plane's resources by dimension, size, format and
+/// flags), for the first presents and whenever that changes. For telling
+/// what a title shows in planes we take only the first of (`present`'s
+/// shortcut: a Series S title's screen stayed black).
+#[cfg(windows)]
+fn log_planes(planes: u32, plane_parameters: *const Plane, parameters: *const u8) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_LOG").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    // Each plane's resources and its two rectangles: a plane description is
+    // nine words (token, count, resources, source rectangles, placements,
+    // then four seen as zero), as the logged words of two planes showed.
+    const PLANE_BYTES: usize = 72;
+    let read = |at: usize, bytes: usize| -> Option<Vec<u8>> {
+        let mut raw = vec![0u8; bytes];
+        (at != 0 && crate::host::read_into(at as *const u8, &mut raw)).then_some(raw)
+    };
+    let word = |raw: &[u8], i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    let mut described = Vec::new();
+    for p in 0..planes.min(3) as usize {
+        let Some(raw) = read(plane_parameters as usize + p * PLANE_BYTES, PLANE_BYTES) else {
+            described.push(format!("plane {p}: (unread)"));
+            continue;
+        };
+        let count = (word(&raw, 1) & 0xffff_ffff).min(4) as usize;
+        let list = word(&raw, 2) as usize;
+        let mut resources = Vec::new();
+        if let Some(pointers) = read(list, 8 * count) {
+            for i in 0..count {
+                let r = word(&pointers, i) as This;
+                resources.push(format!("{:?}", crate::resource::describe(r)));
+            }
+        }
+        let rect = |at: u64| {
+            read(at as usize, 16).map_or(String::from("-"), |r| {
+                let v: Vec<i32> = r.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap_or([0; 4]))).collect();
+                format!("{v:?}")
+            })
+        };
+        described.push(format!(
+            "plane {p}: [{}] source {} placement {}",
+            resources.join(" "),
+            rect(word(&raw, 3)),
+            rect(word(&raw, 4))
+        ));
+    }
+    let key = format!("planes={planes} {}", described.join("; "));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let lines = LINES.load(Ordering::Relaxed);
+    if lines >= 200 || (last.as_deref() == Some(key.as_str()) && lines >= 6) {
+        return;
+    }
+    LINES.fetch_add(1, Ordering::Relaxed);
+    *last = Some(key.clone());
+    let words = |at: *const u8, bytes: usize| {
+        let mut raw = vec![0u8; bytes];
+        if at.is_null() || !crate::host::read_into(at, &mut raw) {
+            return String::from("(unread)");
+        }
+        raw.chunks(8)
+            .map(|c| format!("{:016x}", u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    tracing::info!(
+        frame = FRAMES.load(Ordering::Relaxed) + 1,
+        "present: {key}; plane bytes (12 words a plane, up to 3 planes): {}; present parameters: {}",
+        words(plane_parameters.cast(), 96 * planes.clamp(1, 3) as usize),
+        words(parameters, 64)
+    );
 }
 
 fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESULT {
@@ -1417,9 +1512,22 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         && let Some(host) = crate::host::host()
     {
         const COPY_SOURCE: u32 = 0x800;
+        const SHADER_READ: u32 = 0x40;
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
-        let shown = host.present(texture, state, frame);
+        // The second plane (Series S: menus, HUD), put over the first.
+        let over = (planes > 1 && crate::compose::on())
+            .then(|| second_plane(plane_parameters))
+            .flatten()
+            .and_then(|r| {
+                let texture = crate::resource::host_resource(r)?.clone();
+                let state = crate::resource::host_transition(r, SHADER_READ).map_or(SHADER_READ, |(_, before)| before);
+                Some((r, texture, state))
+            });
+        let shown = host.present_planes(texture, state, over.as_ref().map(|(_, t, s)| (t, *s)), frame);
+        if let Some((r, _, s)) = over {
+            crate::resource::host_transition(r, s);
+        }
         crate::resource::host_transition(resource, state);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, state, shown);

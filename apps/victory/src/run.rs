@@ -76,6 +76,18 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The PC build of FidelityFX's upscaler in place of the title's console
+    // one (whose shaders do not all translate for a 32-lane card): with
+    // VICTORY_FIDELITYFX_DIR naming the folder of AMD's signed
+    // amd_fidelityfx_upscaler_dx12.dll. Before the first lookup builds the
+    // import registry.
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|d| !d.is_empty()) {
+        let dir = std::path::PathBuf::from(dir);
+        victory_hle::modules::fidelityfx::use_host_dir(&dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("loading the PC FidelityFX upscaler from {}", dir.display()))?;
+    }
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the

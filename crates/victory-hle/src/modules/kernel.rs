@@ -106,6 +106,9 @@ pub extern "system" fn LoadLibraryExA(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
+    if !name.is_null() && hidden(&narrow(name)) {
+        return not_found();
+    }
     if !name.is_null()
         && let Some(handle) = find_module(&narrow(name), runs_code(flags))
     {
@@ -120,12 +123,49 @@ pub extern "system" fn LoadLibraryExW(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
+    if !name.is_null() && hidden(&wide(name)) {
+        return not_found();
+    }
     if !name.is_null()
         && let Some(handle) = find_module(&wide(name), runs_code(flags))
     {
         return handle;
     }
     host::load_library_ex_w(name, file, flags)
+}
+
+/// `VICTORY_HIDE_DLLS=a.dll,b.dll`: those DLLs load as if they were not
+/// there (null, `ERROR_MOD_NOT_FOUND`), whether they are the title's or the
+/// host's. For finding what a title does without one, e.g. the upscaler it
+/// loads on the Series S profile, whose programs do not translate (their
+/// containers hold an `ACCC` part, not `DXIL`) and whose output stayed black.
+fn hidden(path: &str) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_HIDE_DLLS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|n| n.trim().to_ascii_lowercase().trim_end_matches(".dll").to_owned())
+            .filter(|n| !n.is_empty())
+            .collect()
+    });
+    if list.is_empty() {
+        return false;
+    }
+    let base = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+    let base = base.trim_end_matches(".dll");
+    let hide = list.iter().any(|n| n == base);
+    if hide {
+        tracing::info!(name = path, "a DLL load is answered as missing (VICTORY_HIDE_DLLS)");
+    }
+    hide
+}
+
+/// What a load of a missing DLL answers.
+fn not_found() -> *mut c_void {
+    const ERROR_MOD_NOT_FOUND: u32 = 126;
+    host::set_last_error(ERROR_MOD_NOT_FOUND);
+    std::ptr::null_mut()
 }
 
 /// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,

@@ -2843,6 +2843,16 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+/// Diagnostics (`crate::queue`'s present log): a title resource's
+/// dimension, width, height, format and flags.
+pub(crate) fn describe(this: This) -> Option<(u32, u64, u32, u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    Some((d.dimension, d.width, d.height, d.format, d.flags))
+}
+
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
