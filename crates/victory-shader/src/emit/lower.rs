@@ -4133,6 +4133,13 @@ impl<'a> Lower<'a> {
             return Ok(some);
         }
         if !made.is_none_or(|b| self.all_lanes(b)) {
+            // Where not every lane runs the halves cannot meet: each host wave's own answer
+            // (`VICTORY_SPIN_HALF=0` refuses instead). Right for the upscaler's spin-waits on
+            // flags other groups set from 0 to 1 (wave64 passes at 0x218): each half waits
+            // until its own lanes see theirs set, which the console's wave waits for too.
+            if std::env::var_os("VICTORY_SPIN_HALF").is_none_or(|v| v != "0") {
+                return Ok(some);
+            }
             need(made.unwrap_or(0));
             return Err("a lane mask exchanged where not every lane runs");
         }
@@ -6028,10 +6035,29 @@ impl<'a> Lower<'a> {
 
     fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
         let v = inst.read(Reg::Scc).ok_or("an unread SCC")?;
-        match self.get(v)? {
-            Val::Bit(x) => Ok(x),
-            _ => Err("SCC without a value"),
+        match self.get(v) {
+            Ok(Val::Bit(x)) => Ok(x),
+            Ok(_) => Err("SCC without a value"),
+            // Of a mask operation whose result lies within EXEC: whether some lane is left
+            // (the upscaler's spin-wait on a neighbour group's flag). Ported from
+            // avatarmanz/VIctory-7900XTX.
+            Err(LANE_MASK) if self.within_exec(v) => self.scc_some(v),
+            Err(why) => Err(why),
         }
+    }
+
+    /// Whether the mask operation that sets the SCC value `scc` gives no lane outside EXEC
+    /// a bit.
+    fn within_exec(&self, scc: Value) -> bool {
+        let Some(&b) = self.def_block.get(&scc) else {
+            return false;
+        };
+        let by = self.x.p.blocks[b].insts.iter().find(|i| i.write(Reg::Scc) == Some(scc));
+        by.is_some_and(|i| {
+            i.write(Reg::S(EXEC)).is_some()
+                || matches!(&i.fields, Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. }
+                    if i.write(Reg::S(*code)).is_some_and(|lo| self.x.st.active.contains(&lo)))
+        })
     }
 
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {

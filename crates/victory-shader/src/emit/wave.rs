@@ -180,7 +180,22 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         let Some(end) = end else {
             break;
         };
-        let shapes = simulate(&insts[i + 1..end], wave, saved);
+        // Lane reads right after the restore (`v_readlane_b32 s, v, 63`: the last lane of a
+        // wave64 reduction, which holds the whole wave's result) belong to the section: they
+        // read what it left in a lane, whatever EXEC is.
+        let mut tail = end;
+        while tail + 1 < insts.len() && insts[tail + 1].name() == "v_readlane_b32" {
+            tail += 1;
+        }
+        let shapes = if tail > end {
+            let steps: Vec<Inst> = insts[i + 1..end].iter().chain(&insts[end + 1..=tail]).cloned().collect();
+            simulate(&steps, wave, saved)
+        } else {
+            simulate(&insts[i + 1..end], wave, saved)
+        };
+        // With lane reads, the restore and the reads are steps of the section too: what is
+        // lowered as usual starts after them.
+        let end = if tail > end { tail + 1 } else { end };
         out.insert(i, Section { end, shapes });
         i = end + 1;
     }
